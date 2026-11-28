@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import jax
@@ -18,6 +20,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from . import _tree
+from ._output import _create_output_dir, _write_samples
 from .diagnostics import Failures, FitDiagnostics, FitStats, MGSLDiagnostics
 from .likelihood import Likelihood
 from .mgvi import (
@@ -154,7 +157,9 @@ class _Batches:
 
     With one batch and no devices, per-path arrays stay on the device between calls."""
 
-    def __init__(self, n_paths, batch_size, devices, vectorize):
+    def __init__(
+        self, n_paths, batch_size, devices, vectorize, path_ids: np.ndarray | None = None
+    ):
         if devices is not None and not isinstance(devices, Sequence):
             raise TypeError("devices must be None or a sequence of jax devices")
         self.devices = None if devices is None else tuple(devices)
@@ -171,18 +176,27 @@ class _Batches:
                 )
             bs = min(bs, -(-n_paths // n_dev) * n_dev)
         self.n_paths, self.bs, self.vectorize = n_paths, bs, bool(vectorize)
+        self.path_ids = path_ids
         self.n_batches = -(-n_paths // bs)
         self.resident = self.n_batches == 1 and self.devices is None and bs == n_paths
 
-    def run(self, kernel, replicated, per_path, **static):
+    def run(self, kernel, replicated, per_path, *, on_batch=None, **static):
         """``per_path``: arrays with leading axis n_paths (host or device). Returns outputs with
         leading axis n_paths: device arrays if ``resident``, else host arrays."""
         # JAX's RBG generators use the first key across a vmapped batch.
         vectorize = self.vectorize and static["impl"] not in ("rbg", "unsafe_rbg")
         static = dict(static, vectorize=vectorize)
         if self.resident:
-            paths = jnp.arange(self.n_paths, dtype=jnp.int32)
-            return _JITTED[kernel](*replicated, paths, *per_path, **static)
+            paths = (
+                jnp.arange(self.n_paths, dtype=jnp.int32)
+                if self.path_ids is None
+                else jnp.asarray(self.path_ids, dtype=jnp.int32)
+            )
+            result = _JITTED[kernel](*replicated, paths, *per_path, **static)
+            if on_batch is not None:
+                result = jax.device_get(result)
+                on_batch(slice(0, self.n_paths), result)
+            return result
         if self.devices is None:
             fn, sharding = functools.partial(_JITTED[kernel], **static), None
         else:
@@ -190,13 +204,17 @@ class _Batches:
         out = None
         for b in range(self.n_batches):
             idx = np.arange(b * self.bs, min((b + 1) * self.bs, self.n_paths))
-            padded = np.concatenate([idx, np.full(self.bs - idx.size, idx[-1])]).astype(np.int32)
-            args = [padded] + [
+            padded = np.concatenate([idx, np.full(self.bs - idx.size, idx[-1])])
+            paths = padded if self.path_ids is None else self.path_ids[padded]
+            args = [paths.astype(np.int32)] + [
                 jnp.take(a, padded, axis=0) if isinstance(a, jax.Array) else a[padded]
                 for a in per_path
             ]
             args = [jax.device_put(a, sharding) if sharding is not None else a for a in args]
             res = jax.device_get(fn(*replicated, *args))
+            if on_batch is not None:
+                rows = slice(int(idx[0]), int(idx[-1]) + 1)
+                on_batch(rows, jax.tree_util.tree_map(lambda a, n=idx.size: a[:n], res))
             if out is None:
                 out = jax.tree_util.tree_map(
                     lambda a: np.empty((self.n_paths, *a.shape[1:]), a.dtype), res
@@ -403,8 +421,9 @@ def _init(
     vectorize,
     *,
     initial_samples=None,
+    prepared=None,
 ):
-    struct, mu_flat = _prepare_init(lik, mu, options)
+    struct, mu_flat = _prepare_init(lik, mu, options) if prepared is None else prepared
     n_paths = _as_int("n_paths", n_paths, 1)
     tau_start = _as_float("tau_start", tau_start)
     if tau_start <= 0:
@@ -469,6 +488,7 @@ def advance(
     vectorize: bool = False,
     progress: bool = True,
     _warn: bool = True,
+    _validated: bool = False,
 ) -> tuple[SLState, Report]:
     """Advance every path of ``state`` along the grid ``taus``.
 
@@ -504,7 +524,8 @@ def advance(
     _check_lik(lik)
     _check_state(state)
     _check_options(options)
-    _check_lik_accepts(lik, state.struct)
+    if not _validated:
+        _check_lik_accepts(lik, state.struct)
     taus = np.asarray(taus, np.float64)
     if taus.ndim != 1 or taus.size < 2:
         raise ValueError("taus must be a 1D array of at least 2 points")
@@ -517,7 +538,7 @@ def advance(
         )
     dtype = state.y.dtype
     st, rt = split_options(options, state.d, dtype, calculate_diagnostics)
-    batches = _Batches(state.n_paths, batch_size, devices, vectorize)
+    batches = _Batches(state.n_paths, batch_size, devices, vectorize, state.path_ids)
     pre, key_data = _precond(options), jnp.asarray(state.key_data)
     static = {"impl": state.key_impl, "st": st, "hstruct": HashableStruct(state.struct)}
     y, xbar = state.y, state.xbar
@@ -547,14 +568,12 @@ def advance(
         failures_total += sum(Failures.from_stats(_with_step_axis(stats)).totals().values())
         bar.line(f"step {k + 1}/{n_steps}", taus[k], stats, failures_total)
     stats = jax.tree_util.tree_map(lambda *a: np.stack(a, axis=1), *per_step)
-    new = SLState(
+    new = replace(
+        state,
         y=np.asarray(y),
         xbar=np.asarray(xbar),
         tau=float(taus[-1]),
         step=state.step + n_steps,
-        key_data=state.key_data,
-        key_impl=state.key_impl,
-        struct=state.struct,
     )
     failures = Failures.from_stats(stats)
     if _warn:
@@ -580,6 +599,9 @@ def finalize(
     vectorize: bool = False,
     progress: bool = True,
     _warn: bool = True,
+    _validated: bool = False,
+    _on_batch=None,
+    _prior_failures: Failures | None = None,
 ) -> tuple[Any, Report]:
     """Draw one sample per path from ``state``.
 
@@ -606,11 +628,23 @@ def finalize(
     _check_lik(lik)
     _check_state(state)
     _check_options(options)
-    _check_lik_accepts(lik, state.struct)
+    if not _validated:
+        _check_lik_accepts(lik, state.struct)
     dtype = state.y.dtype
     st, rt = split_options(options, state.d, dtype, calculate_diagnostics)
-    batches = _Batches(state.n_paths, batch_size, devices, vectorize)
+    batches = _Batches(state.n_paths, batch_size, devices, vectorize, state.path_ids)
     bar = _Progress(progress, 1, state.n_paths)
+
+    def finish(rows, flat, failures):
+        if _prior_failures is not None:
+            failures = jax.tree_util.tree_map(lambda a: a[rows], _prior_failures) + failures
+        return _tree.unravel_batch(_nan_frozen(flat, failures.nonfinite), state.struct), failures
+
+    def completed(rows, terminal):
+        flat, stats = terminal
+        failures = Failures.from_stats(_with_step_axis(stats))
+        _on_batch(rows, *finish(rows, flat, failures))
+
     flat, stats = batches.run(
         _terminal_kernel,
         (
@@ -622,6 +656,7 @@ def finalize(
             jnp.asarray(state.step, jnp.int32),
         ),
         (state.y, state.xbar),
+        on_batch=completed if _on_batch is not None else None,
         impl=state.key_impl,
         st=st,
         hstruct=HashableStruct(state.struct),
@@ -629,8 +664,7 @@ def finalize(
     flat, stats = np.asarray(flat), jax.device_get(stats)
     failures = Failures.from_stats(_with_step_axis(stats))
     bar.line("terminal fit", state.tau, stats, sum(failures.totals().values()))
-    flat = _nan_frozen(flat, failures.nonfinite)
-    samples = _tree.unravel_batch(flat, state.struct)
+    samples, failures = finish(slice(None), flat, failures)
     if _warn:
         failures.warn("finalize")
     diag = FitDiagnostics.from_stats(stats) if calculate_diagnostics else None
@@ -684,6 +718,7 @@ def sample(
     devices: Sequence | None = None,
     vectorize: bool = False,
     progress: bool = True,
+    output_dir: str | os.PathLike[str] | None = None,
 ) -> Result:
     """Draw ``schedule.n_paths`` posterior samples with MGSL.
 
@@ -727,6 +762,12 @@ def sample(
     progress : bool
         Print one line per step to stderr (time, local ESS fraction, failure count). The same
         lines go to the ``"mgsl"`` logger at INFO level.
+    output_dir : str or path-like, optional
+        Directory to create for this run. Its parent must exist. Writes each finished path's
+        sample, state and failure counts together in a separate subdirectory. Raises
+        FileExistsError if the directory already exists. Each terminal batch is saved as it
+        finishes. Use :func:`mgsl.load_sample` to read a sample.
+        Completed outputs remain available if a later batch fails. None skips writing.
 
     Returns
     -------
@@ -734,7 +775,39 @@ def sample(
     """
     if not isinstance(schedule, Schedule):
         raise TypeError(f"expected a Schedule, got {type(schedule).__name__}")
-    kw = {"batch_size": batch_size, "devices": devices, "vectorize": vectorize}
+    batches = _Batches(schedule.n_paths, batch_size, devices, vectorize)
+    prepared = _prepare_init(lik, mu, options)
+    if initial_samples is not None:
+        _check_initial_samples(initial_samples, prepared[0], schedule.n_paths)
+    kw = {
+        "run_dir": _create_output_dir(output_dir) if output_dir is not None else None,
+        "batch_size": batch_size,
+        "devices": batches.devices,
+        "vectorize": vectorize,
+        "calculate_diagnostics": calculate_diagnostics,
+        "progress": progress,
+        "prepared": prepared,
+    }
+    result = _sample_group(key, lik, mu, schedule, options, initial_samples=initial_samples, **kw)
+    result.failures.warn("sample")
+    return result
+
+
+def _sample_group(
+    key,
+    lik: Likelihood,
+    mu,
+    schedule: Schedule,
+    options: MGVIOptions,
+    *,
+    calculate_diagnostics: bool,
+    progress: bool,
+    run_dir: Path | None,
+    initial_samples: Any,
+    prepared,
+    **batch_kw,
+) -> Result:
+    """Run paths to completion, saving terminal batches when requested."""
     state, ifail = _init(
         key,
         lik,
@@ -743,7 +816,8 @@ def sample(
         schedule.tau_start,
         options,
         initial_samples=initial_samples,
-        **kw,
+        prepared=prepared,
+        **batch_kw,
     )
     state, rep = advance(
         lik,
@@ -753,8 +827,13 @@ def sample(
         calculate_diagnostics=calculate_diagnostics,
         progress=progress,
         _warn=False,
-        **kw,
+        _validated=True,
+        **batch_kw,
     )
+
+    def save_batch(rows, samples, failures):
+        _write_samples(run_dir, samples, state, failures, rows)
+
     samples, frep = finalize(
         lik,
         state,
@@ -762,14 +841,10 @@ def sample(
         calculate_diagnostics=calculate_diagnostics,
         progress=progress,
         _warn=False,
-        **kw,
+        _validated=True,
+        _on_batch=save_batch if run_dir is not None else None,
+        _prior_failures=ifail + rep.failures,
+        **batch_kw,
     )
-    failures = ifail + rep.failures + frep.failures
-    if np.any(np.asarray(rep.failures.nonfinite) > 0):  # frozen during the steps
-        frozen = np.asarray(rep.failures.nonfinite) > 0
-        samples = jax.tree_util.tree_map(
-            lambda a: np.where(frozen.reshape((-1,) + (1,) * (a.ndim - 1)), np.nan, a), samples
-        )
-    failures.warn("sample")
     diag = rep.diagnostics.with_terminal(frep.diagnostics) if calculate_diagnostics else None
-    return Result(samples, state, schedule, diag, failures)
+    return Result(samples, state, schedule, diag, frep.failures)

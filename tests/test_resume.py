@@ -80,6 +80,8 @@ def test_save_load_roundtrip(tmp_path):
     res = mgsl.sample(jax.random.key(2), lik, fit.mean, mgsl.Schedule(5, 1.0, 50.0, 4), opts)
     path = tmp_path / "state.npz"
     mgsl.save_state(path, res.state)
+    with np.load(path) as f:
+        assert int(f["format_version"]) == 1  # Ordinary states keep the legacy format.
     loaded = mgsl.load_state(path, like=p.zeros())
     for f in ("y", "xbar", "key_data"):
         np.testing.assert_array_equal(getattr(loaded, f), getattr(res.state, f))
