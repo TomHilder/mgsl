@@ -21,14 +21,24 @@ def test_saved_samples_and_checkpoints(tmp_path, key, monkeypatch):
     output_dir = tmp_path / "samples"
     reference = mgsl.sample(*args, **kwargs)
     assert list(tmp_path.iterdir()) == []
+    output_dir.mkdir()
+    note = output_dir / "notes.txt"
+    note.write_text("keep me")
+    collision = output_dir / "path-2"
+    collision.touch()
+    with pytest.raises(FileExistsError, match="path-2"):
+        mgsl.sample(*args, output_dir=output_dir, **kwargs)
+    assert set(output_dir.iterdir()) == {note, collision}
+    collision.unlink()
     result = mgsl.sample(*args, output_dir=output_dir, **kwargs)
+    assert note.read_text() == "keep me"
 
     grid = mgsl.grid(result.state.tau, 100.0, 3)
     continued, _ = mgsl.advance(lik, reference.state, grid, opts, **kwargs)
     refined, _ = mgsl.finalize(lik, continued, opts, **kwargs)
     for name in result.samples:
         np.testing.assert_array_equal(result.samples[name], reference.samples[name])
-    assert sorted(p.name for p in output_dir.iterdir()) == ["path-0", "path-1", "path-2"]
+    assert sorted(p.name for p in output_dir.glob("path-*")) == ["path-0", "path-1", "path-2"]
     wrong_structure = dict(zip(("different_a", "different_b"), jax.tree_util.tree_leaves(mu)))
     with pytest.raises(ValueError, match="latent structure mismatch"):
         mgsl.load_sample(output_dir / "path-0" / "sample.npz", like=wrong_structure)

@@ -14,10 +14,19 @@ import numpy as np
 from .state import _archive_array, _check_struct_meta, _read_array, _struct_meta, save_state
 
 
-def _create_output_dir(output_dir: str | os.PathLike[str]) -> Path:
-    """Reserve a new directory for this run."""
+def _available_path(directory: Path, path_id: int) -> Path:
+    path = directory / f"path-{path_id}"
+    if os.path.lexists(path):
+        raise FileExistsError(f"sample output already exists: {path}")
+    return path
+
+
+def _create_output_dir(output_dir: str | os.PathLike[str], n_paths: int) -> Path:
+    """Create or validate the directory before starting the run."""
     path = Path(output_dir)
-    path.mkdir()
+    path.mkdir(exist_ok=True)
+    for path_id in range(n_paths):
+        _available_path(path, path_id)
     return path
 
 
@@ -29,9 +38,7 @@ def _write_samples(output_dir: Path, samples, state, failures, rows: slice) -> N
     sample_meta = np.asarray(json.dumps({"treedef": treedef, "shapes": shapes, "dtypes": dtypes}))
     for row, index in enumerate(range(rows.start, rows.stop)):
         path_id = index if state.path_ids is None else state.path_ids[index]
-        target = output_dir / f"path-{path_id}"
-        if os.path.lexists(target):
-            raise FileExistsError(f"sample output already exists: {target}")
+        target = _available_path(output_dir, path_id)
         path_row = slice(index, index + 1)
         checkpoint = replace(
             state,

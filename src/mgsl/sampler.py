@@ -763,9 +763,9 @@ def sample(
         Print one line per step to stderr (time, local ESS fraction, failure count). The same
         lines go to the ``"mgsl"`` logger at INFO level.
     output_dir : str or path-like, optional
-        Directory to create for this run. Its parent must exist. Writes each finished path's
-        sample, state and failure counts together in a separate subdirectory. Raises
-        FileExistsError if the directory already exists. Each terminal batch is saved as it
+        New or existing directory for this run. Its parent must exist. Writes each finished
+        path's sample, state and failure counts together in a separate subdirectory.
+        Raises FileExistsError if any of those path names already exist. Each batch is saved as it
         finishes. Use :func:`mgsl.load_sample` to read a sample.
         Completed outputs remain available if a later batch fails. None skips writing.
 
@@ -780,7 +780,9 @@ def sample(
     if initial_samples is not None:
         _check_initial_samples(initial_samples, prepared[0], schedule.n_paths)
     kw = {
-        "run_dir": _create_output_dir(output_dir) if output_dir is not None else None,
+        "run_dir": _create_output_dir(output_dir, schedule.n_paths)
+        if output_dir is not None
+        else None,
         "batch_size": batch_size,
         "devices": batches.devices,
         "vectorize": vectorize,

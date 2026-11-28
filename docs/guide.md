@@ -181,8 +181,8 @@ for k in range(0, 63, 8):
 #### Save finished samples
 
 Pass `output_dir` to save each finished sample with a checkpoint for its path. The parent
-directory must exist. `sample` creates the run directory and raises `FileExistsError` if it
-already exists.
+directory must exist. The run directory can already exist. MGSL leaves unrelated files in
+place and raises `FileExistsError` before sampling if a planned path directory name is in use.
 
 ```python
 result = mgsl.sample(
