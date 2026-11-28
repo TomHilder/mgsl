@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `initial_samples` lets `mgsl.init` and `mgsl.sample` use supplied latent draws.
+
 ## [0.1.2] - 2026-11-26
 
 ### Fixed

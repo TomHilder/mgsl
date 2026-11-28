@@ -137,6 +137,22 @@ conjugate gradients (CG), for standard-normal \(\mathbf{z}_1, \mathbf{z}_2\).
 The run uses the dtype of the centre `mu`. Float64 (`jax.config.update("jax_enable_x64",
 True)`) is recommended; float32 works with looser attainable CG tolerances.
 
+### Reuse MGVI draws
+
+If you already have a fitted centre and batched residuals, add the centre to every residual
+and pass one full latent draw per path. Use the centre as `mu` so each path's first local
+fit starts there.
+
+```python
+from jax.tree_util import tree_map
+
+draws = tree_map(lambda centre, residual: centre + residual, mu, residuals)
+result = mgsl.sample(key, lik, mu, schedule, options, initial_samples=draws)
+```
+
+Each residual leaf has a leading axis of length `schedule.n_paths`. MGSL still adds
+independent noise to the initial observations.
+
 ### Resuming and checkpointing
 
 The state holds everything needed to continue/resume paths. This includes he paths'

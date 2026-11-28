@@ -51,6 +51,74 @@ def test_legacy_keys_accepted(lin):
     np.testing.assert_array_equal(a.samples, b.samples)
 
 
+def test_initial_samples_set_observation_and_keep_warm_start():
+    key = jax.random.key(7)
+    mu = {"offset": np.array(2.0), "weights": np.array([[3.0, 4.0]])}
+    draws = {
+        "offset": np.array([-1.0, 0.5, 2.0]),
+        "weights": jnp.array([[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]]]),
+    }
+    lik = mgsl.gaussian(lambda x: x["offset"] + x["weights"][0], np.zeros(2), noise_std=1.0)
+    schedule = mgsl.Schedule(3, 4.0, 8.0, 2)
+    options = tight_options()
+
+    def unavailable_at_init(x, tau):
+        raise AssertionError("supplied draws should not need an initialization preconditioner")
+
+    # The existing observation stream uses the second child of the start key for each path.
+    start = jax.random.fold_in(key, 0)
+    noise = []
+    for path in range(3):
+        path_start = jax.random.fold_in(jax.random.fold_in(start, path), 0)
+        _, noise_key = jax.random.split(path_start)
+        noise.append(jax.random.normal(noise_key, (3,), dtype=jnp.float64))
+    expected = 4.0 * np.array([[-1.0, 1.0, 2.0], [0.5, 3.0, 4.0], [2.0, 5.0, 6.0]])
+    expected += 2.0 * np.asarray(noise)
+
+    for execution in ({}, {"batch_size": 2, "devices": jax.devices("cpu")[:2], "vectorize": True}):
+        state = mgsl.init(
+            key,
+            lik,
+            mu,
+            n_paths=schedule.n_paths,
+            tau_start=schedule.tau_start,
+            options=replace(options, preconditioner=unavailable_at_init),
+            initial_samples=draws,
+            **execution,
+        )
+        # Allow only floating-point rounding in the observation formula.
+        np.testing.assert_allclose(state.y, expected, rtol=1e-14, atol=1e-14)
+        np.testing.assert_array_equal(state.xbar, np.tile([2.0, 3.0, 4.0], (3, 1)))
+
+    result = mgsl.sample(key, lik, mu, schedule, options, initial_samples=draws, progress=False)
+    continued, _ = mgsl.advance(lik, state, schedule.taus, options, progress=False)
+    np.testing.assert_allclose(result.state.y, continued.y, rtol=1e-14, atol=1e-14)
+    assert not result.failures.any()
+
+
+@pytest.mark.parametrize(
+    "draws, error, match",
+    [
+        (np.zeros((2, 3)), ValueError, "initial_samples.*structure"),
+        ({"x": np.zeros((1, 3))}, ValueError, "initial_samples.*shape"),
+        ({"x": np.zeros((2, 3), int)}, TypeError, "initial_samples.*dtype"),
+        ({"x": np.full((2, 3), np.nan)}, ValueError, "initial_samples.*finite"),
+    ],
+)
+def test_initial_samples_validation(draws, error, match):
+    lik = mgsl.gaussian(lambda x: x["x"], np.zeros(3), noise_std=1.0)
+    with pytest.raises(error, match=match):
+        mgsl.init(
+            jax.random.key(0),
+            lik,
+            {"x": np.zeros(3)},
+            n_paths=2,
+            tau_start=1.0,
+            options=tight_options(),
+            initial_samples=draws,
+        )
+
+
 @pytest.mark.parametrize("batch_size", [1, 5, 12, 50])
 def test_batching_does_not_change_samples(lin, batch_size):
     ref = small(lin)
@@ -213,4 +281,22 @@ def test_devices_shard_identically():
         assert isinstance(s.y, np.ndarray)
         """,
         {"XLA_FLAGS": "--xla_force_host_platform_device_count=4"},
+    )
+
+
+def test_supplied_draws_match_effective_jax_dtype():
+    run_subprocess(
+        """
+        import jax, jax.numpy as jnp, numpy as np
+        import mgsl
+        from problems import tight_options
+        jax.config.update("jax_enable_x64", False)
+        mu = np.zeros(2, dtype=np.float64)
+        lik = mgsl.gaussian(lambda x: x, jnp.zeros(2), noise_std=1.0)
+        state = mgsl.init(
+            jax.random.key(0), lik, mu, n_paths=2, tau_start=1.0,
+            options=tight_options(), initial_samples=jnp.zeros((2, 2), dtype=jnp.float32),
+        )
+        assert state.y.dtype == np.float32
+        """
     )
