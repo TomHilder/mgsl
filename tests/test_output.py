@@ -90,6 +90,7 @@ def test_saved_frozen_paths_contain_nan_and_failure_counts(tmp_path, key):
             mgsl.Schedule(2, 1.0, 10.0, 3),
             tight_options(),
             output_dir=output_dir,
+            sequential=True,
             progress=False,
         )
     assert len(warnings) == 1

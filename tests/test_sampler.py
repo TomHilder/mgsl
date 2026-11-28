@@ -275,6 +275,23 @@ def test_devices_shard_identically():
         np.testing.assert_allclose(shard.samples, ref.samples, rtol=1e-8, atol=1e-10)
         with pytest.raises(ValueError, match="multiple"):
             go(devices=jax.devices(), batch_size=6)
+        seq = go(devices=jax.devices()[:1], batch_size=4, sequential=True)
+        np.testing.assert_allclose(seq.samples, ref.samples, rtol=1e-8, atol=1e-10)
+        both = go(devices=jax.devices()[:2], sequential=True)
+        np.testing.assert_allclose(both.samples, ref.samples, rtol=1e-8, atol=1e-10)
+        from unittest.mock import patch
+        from mgsl import sampler
+        odd = mgsl.Schedule(5, 1.0, 1e3, 4)
+        odd_args = (jax.random.key(0), p.lik(), jnp.asarray(p.mean), odd, tight_options())
+        with patch.object(sampler, "_init", wraps=sampler._init) as init:
+            out = mgsl.sample(*odd_args, devices=jax.devices()[:2], sequential=True)
+        assert [c.kwargs["path_ids"].tolist() for c in init.call_args_list] == [
+            [0, 1], [2, 3], [4]
+        ]
+        np.testing.assert_allclose(out.samples, ref.samples[:5], rtol=1e-8, atol=1e-10)
+        np.testing.assert_array_equal(out.state.path_ids, np.arange(5))
+        with pytest.raises(ValueError, match="multiple"):
+            go(devices=jax.devices()[:2], batch_size=3, sequential=True)
         # no devices requested: nothing sharded, output on one device
         s = mgsl.init(jax.random.key(0), p.lik(), jnp.asarray(p.mean), n_paths=4,
                       tau_start=1.0, options=tight_options())

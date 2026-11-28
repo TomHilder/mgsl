@@ -302,14 +302,15 @@ def _precond(options):
 class _Progress:
     """One line per step on stderr (and on the "mgsl" logger)."""
 
-    def __init__(self, enabled, n_steps, n_paths):
+    def __init__(self, enabled, n_steps, n_paths, path_label):
         self.enabled, self.n_steps, self.n_paths = enabled, n_steps, n_paths
+        self.path_label = path_label
         self.t = time.perf_counter()
 
     def line(self, label, tau, stats, failures_total):
         now = time.perf_counter()
         dt, self.t = now - self.t, now
-        msg = f"mgsl  {label}  tau=10^{np.log10(tau):.2f}  {dt:.2f} s"
+        msg = f"mgsl  {self.path_label}{label}  tau=10^{np.log10(tau):.2f}  {dt:.2f} s"
         ess = np.asarray(stats.ess)
         if np.any(np.isfinite(ess)):
             msg += f"  ESS fraction median {np.nanmedian(ess):.2f}, min {np.nanmin(ess):.2f}"
@@ -421,6 +422,7 @@ def _init(
     vectorize,
     *,
     initial_samples=None,
+    path_ids: np.ndarray | None = None,
     prepared=None,
 ):
     struct, mu_flat = _prepare_init(lik, mu, options) if prepared is None else prepared
@@ -432,7 +434,7 @@ def _init(
     key = _key(key)
     impl = str(jax.random.key_impl(key))
     key_data = jax.random.key_data(key)
-    batches = _Batches(n_paths, batch_size, devices, vectorize)
+    batches = _Batches(n_paths, batch_size, devices, vectorize, path_ids)
     zeros = np.zeros(n_paths, np.int32)
     tau0 = jnp.asarray(tau_start, dtype)
     if initial_samples is None:
@@ -451,7 +453,8 @@ def _init(
         y, finite = batches.run(_init_from_samples_kernel, (key_data, tau0), leaves, impl=impl)
         bad_paths = np.flatnonzero(~np.asarray(finite))
         if bad_paths.size:
-            path = bad_paths[0]
+            row = bad_paths[0]
+            path = row if path_ids is None else path_ids[row]
             raise ValueError(
                 f"initial_samples must be finite, got a non-finite draw at path {path}"
             )
@@ -472,6 +475,7 @@ def _init(
         key_data=np.asarray(key_data),
         key_impl=impl,
         struct=struct,
+        path_ids=path_ids,
     )
     return state, failures
 
@@ -488,6 +492,7 @@ def advance(
     vectorize: bool = False,
     progress: bool = True,
     _warn: bool = True,
+    _path_label: str = "",
     _validated: bool = False,
 ) -> tuple[SLState, Report]:
     """Advance every path of ``state`` along the grid ``taus``.
@@ -545,7 +550,7 @@ def advance(
     if batches.resident:
         y, xbar = jnp.asarray(y), jnp.asarray(xbar)
     n_steps = taus.size - 1
-    bar = _Progress(progress, n_steps, state.n_paths)
+    bar = _Progress(progress, n_steps, state.n_paths, _path_label)
     per_step, failures_total = [], 0
     for k in range(n_steps):
         step = state.step + k
@@ -599,6 +604,7 @@ def finalize(
     vectorize: bool = False,
     progress: bool = True,
     _warn: bool = True,
+    _path_label: str = "",
     _validated: bool = False,
     _on_batch=None,
     _prior_failures: Failures | None = None,
@@ -633,7 +639,7 @@ def finalize(
     dtype = state.y.dtype
     st, rt = split_options(options, state.d, dtype, calculate_diagnostics)
     batches = _Batches(state.n_paths, batch_size, devices, vectorize, state.path_ids)
-    bar = _Progress(progress, 1, state.n_paths)
+    bar = _Progress(progress, 1, state.n_paths, _path_label)
 
     def finish(rows, flat, failures):
         if _prior_failures is not None:
@@ -718,6 +724,7 @@ def sample(
     devices: Sequence | None = None,
     vectorize: bool = False,
     progress: bool = True,
+    sequential: bool = False,
     output_dir: str | os.PathLike[str] | None = None,
 ) -> Result:
     """Draw ``schedule.n_paths`` posterior samples with MGSL.
@@ -762,12 +769,19 @@ def sample(
     progress : bool
         Print one line per step to stderr (time, local ESS fraction, failure count). The same
         lines go to the ``"mgsl"`` logger at INFO level.
+    sequential : bool
+        If True, initialise, advance and finalise one group of paths before starting the next.
+        Groups have up to ``batch_size`` paths or one path per selected device when omitted.
+        With neither argument, groups contain one path.
+        Each path uses the same random keys as in the default mode. Results may differ
+        by floating-point rounding across compiled batch shapes.
     output_dir : str or path-like, optional
         New or existing directory for this run. Its parent must exist. Writes each finished
         path's sample, state and failure counts together in a separate subdirectory.
-        Raises FileExistsError if any of those path names already exist. Each batch is saved as it
-        finishes. Use :func:`mgsl.load_sample` to read a sample.
-        Completed outputs remain available if a later batch fails. None skips writing.
+        Raises FileExistsError if any of those path names already exist. Each batch is saved
+        as it finishes. With ``sequential=True``, each group is saved before the next starts.
+        Use :func:`mgsl.load_sample` to read a sample. Completed outputs remain available
+        if a later batch fails. None skips writing.
 
     Returns
     -------
@@ -790,7 +804,40 @@ def sample(
         "progress": progress,
         "prepared": prepared,
     }
-    result = _sample_group(key, lik, mu, schedule, options, initial_samples=initial_samples, **kw)
+    if sequential:
+        width = batches.bs if batch_size is not None else len(batches.devices or (None,))
+        result = None
+        for start in range(0, schedule.n_paths, width):
+            stop = min(start + width, schedule.n_paths)
+            group = _sample_group(
+                key,
+                lik,
+                mu,
+                replace(schedule, n_paths=stop - start),
+                options,
+                initial_samples=jax.tree_util.tree_map(
+                    lambda leaf, start=start, stop=stop: (
+                        jax.lax.dynamic_slice_in_dim(leaf, np.int32(start), stop - start)
+                        if isinstance(leaf, jax.Array)
+                        else leaf[start:stop]
+                    ),
+                    initial_samples,
+                ),
+                path_ids=np.arange(start, stop, dtype=np.int32),
+                path_label=(
+                    f"path {stop}/{schedule.n_paths}  "
+                    if width == 1
+                    else f"paths {start + 1}-{stop}/{schedule.n_paths}  "
+                ),
+                **kw,
+            )
+            result = _store_group(result, group, schedule, slice(start, stop))
+            del group
+        assert result is not None
+    else:
+        result = _sample_group(
+            key, lik, mu, schedule, options, initial_samples=initial_samples, **kw
+        )
     result.failures.warn("sample")
     return result
 
@@ -807,9 +854,11 @@ def _sample_group(
     run_dir: Path | None,
     initial_samples: Any,
     prepared,
+    path_ids: np.ndarray | None = None,
+    path_label: str = "",
     **batch_kw,
 ) -> Result:
-    """Run paths to completion, saving terminal batches when requested."""
+    """Run one group to completion with the given global IDs, without warning."""
     state, ifail = _init(
         key,
         lik,
@@ -818,6 +867,7 @@ def _sample_group(
         schedule.tau_start,
         options,
         initial_samples=initial_samples,
+        path_ids=path_ids,
         prepared=prepared,
         **batch_kw,
     )
@@ -829,6 +879,7 @@ def _sample_group(
         calculate_diagnostics=calculate_diagnostics,
         progress=progress,
         _warn=False,
+        _path_label=path_label,
         _validated=True,
         **batch_kw,
     )
@@ -843,6 +894,7 @@ def _sample_group(
         calculate_diagnostics=calculate_diagnostics,
         progress=progress,
         _warn=False,
+        _path_label=path_label,
         _validated=True,
         _on_batch=save_batch if run_dir is not None else None,
         _prior_failures=ifail + rep.failures,
@@ -850,3 +902,46 @@ def _sample_group(
     )
     diag = rep.diagnostics.with_terminal(frep.diagnostics) if calculate_diagnostics else None
     return Result(samples, state, schedule, diag, frep.failures)
+
+
+def _store_group(result: Result | None, group: Result, schedule: Schedule, rows: slice) -> Result:
+    if group.state.n_paths == schedule.n_paths:
+        return replace(group, schedule=schedule)
+
+    def store(target, source):
+        def write(out, values):
+            if out is None:
+                out = np.empty((schedule.n_paths, *values.shape[1:]), dtype=values.dtype)
+            out[rows] = values
+            return out
+
+        if target is None:
+            return jax.tree_util.tree_map(lambda a: write(None, a), source)
+        return jax.tree_util.tree_map(write, target, source)
+
+    source = group.state
+    dest = result.state if result is not None else None
+    state = replace(
+        source,
+        y=store(dest.y if dest else None, source.y),
+        xbar=store(dest.xbar if dest else None, source.xbar),
+        path_ids=store(dest.path_ids if dest else None, source.path_ids),
+    )
+    diag = group.diagnostics
+    if diag is not None:
+        prev = result.diagnostics if result is not None else None
+        diag = replace(
+            diag,
+            ess_fraction=store(prev.ess_fraction if prev else None, diag.ess_fraction),
+            newton_iter=store(prev.newton_iter if prev else None, diag.newton_iter),
+            cg_newton=store(prev.cg_newton if prev else None, diag.cg_newton),
+            cg_draws=store(prev.cg_draws if prev else None, diag.cg_draws),
+            terminal=store(prev.terminal if prev else None, diag.terminal),
+        )
+    return Result(
+        store(result.samples if result else None, group.samples),
+        state,
+        schedule,
+        diag,
+        store(result.failures if result else None, group.failures),
+    )

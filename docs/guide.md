@@ -186,7 +186,7 @@ place and raises `FileExistsError` before sampling if a planned path directory n
 
 ```python
 result = mgsl.sample(
-    key, lik, mu, schedule, options, output_dir="run"
+    key, lik, mu, schedule, options, sequential=True, output_dir="run"
 )
 sample = mgsl.load_sample("run/path-1/sample.npz", like=mu)
 state = mgsl.load_state("run/path-1/state.npz", like=mu)
@@ -206,7 +206,7 @@ match the path rows in the returned result.
 - `metadata.json` gives `path_id`, `tau_final`, and `failures`. Counts cover the start,
   all steps, and the terminal fit.
 
-MGSL writes each terminal batch as it finishes. Completed path directories remain
+The default mode writes each terminal batch as it finishes. Completed path directories remain
 available if a later batch fails, a solver warning is raised as an error, or the run is interrupted.
 Continue a saved path explicitly using `load_state`, `advance`, and `finalize`.
 
@@ -214,13 +214,19 @@ Continue a saved path explicitly using `load_state`, `advance`, and `finalize`.
 
 By default, `mgsl.sample` advances all paths to each grid point before taking the next step.
 
+- `sequential=True` in `mgsl.sample` starts, advances and finalises a group of paths before
+  starting the next group. Set `batch_size` for the number of paths in a group. If omitted,
+  a group has one path per selected device, or one path without explicit devices.
+  For example, `batch_size=8` finishes the first eight paths before starting the next eight.
+  The result contains all paths in order, with the same random keys as in the default mode.
+  With `output_dir`, each group is saved before the next begins.
 - `vectorize`: within a compiled call, paths run one after another by default, each with as
   many solver iterations as it needs. `vectorize=True` batches them with `jax.vmap` instead,
   which is faster for cheap models and on accelerators, but every solver loop then runs as long
   as its slowest path.
 - `batch_size`: paths per compiled call. By default all paths go in one call and stay on the
-  device between steps; smaller batches bound device memory (they run one after another, and
-  the last is padded, so there is one compilation).
+  device between steps. Smaller batches bound device memory. In sequential mode a shorter
+  final group can use a different compiled shape.
 - `devices`: shard each batch over exactly these devices. The batch size (default `n_paths`,
   padded) must be a multiple of `len(devices)`. Nothing is sharded unless asked.
 
