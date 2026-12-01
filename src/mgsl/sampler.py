@@ -13,7 +13,6 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.flatten_util import ravel_pytree
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -82,7 +81,7 @@ def _init_from_samples_kernel(key_data, tau0, paths, *leaves, impl, vectorize):
         flat = [leaf.ravel() for leaf in draw_leaves]
         draw = jnp.concatenate(flat) if flat else jnp.empty(0, tau0.dtype)
         _, noise_key = _start_keys(key_data, impl, p)
-        return _initial_observation(draw, noise_key, tau0), jnp.all(jnp.isfinite(draw))
+        return _initial_observation(draw, noise_key, tau0)
 
     return _map(one, (paths, *leaves), vectorize)
 
@@ -177,7 +176,7 @@ class _Batches:
     def run(self, kernel, replicated, per_path, **static):
         """``per_path``: arrays with leading axis n_paths (host or device). Returns outputs with
         leading axis n_paths: device arrays if ``resident``, else host arrays."""
-        # JAX's RBG generators use the first key across a vmapped batch.
+        # Under vmap, RBG draws depend only on the batch's first key and the row (issue #17).
         vectorize = self.vectorize and static["impl"] not in ("rbg", "unsafe_rbg")
         static = dict(static, vectorize=vectorize)
         if self.resident:
@@ -269,6 +268,14 @@ def _check_initial_samples(samples, struct, n_paths: int):
         dtype = centre.dtype
         if jax.dtypes.canonicalize_dtype(draw.dtype) != dtype:
             raise TypeError(f"{name} must have dtype {dtype}, got {draw.dtype}")
+    finite = np.ones(n_paths, bool)
+    for (_, draw), centre in zip(leaves, centres):
+        xp = jnp if isinstance(draw, jax.Array) else np
+        rows = xp.reshape(draw, (n_paths, int(np.prod(centre.shape, dtype=np.int64))))
+        finite &= np.asarray(xp.all(xp.isfinite(rows), axis=1))
+    if not finite.all():
+        path = int(np.flatnonzero(~finite)[0])
+        raise ValueError(f"initial_samples must be finite, got a non-finite draw at path {path}")
     return tuple(draw for _, draw in leaves)
 
 
@@ -388,7 +395,8 @@ def _prepare_init(lik, mu, options):
     _check_options(options)
     struct = _check_centre(mu)
     _check_lik_accepts(lik, struct)
-    return struct, ravel_pytree(mu)[0]
+    ravel, _, _, _ = _tree.make_unravel(struct)
+    return struct, jnp.asarray(ravel(mu))
 
 
 def _init(
@@ -429,13 +437,7 @@ def _init(
         capped, breakdown = np.asarray(solves.capped), np.asarray(solves.breakdown)
     else:
         leaves = _check_initial_samples(initial_samples, struct, n_paths)
-        y, finite = batches.run(_init_from_samples_kernel, (key_data, tau0), leaves, impl=impl)
-        bad_paths = np.flatnonzero(~np.asarray(finite))
-        if bad_paths.size:
-            path = bad_paths[0]
-            raise ValueError(
-                f"initial_samples must be finite, got a non-finite draw at path {path}"
-            )
+        y = batches.run(_init_from_samples_kernel, (key_data, tau0), leaves, impl=impl)
         capped = breakdown = zeros
     failures = Failures(
         draw_cg_capped=capped,

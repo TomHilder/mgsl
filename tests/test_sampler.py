@@ -75,7 +75,7 @@ def test_initial_samples_set_observation_and_keep_warm_start():
     expected = 4.0 * np.array([[-1.0, 1.0, 2.0], [0.5, 3.0, 4.0], [2.0, 5.0, 6.0]])
     expected += 2.0 * np.asarray(noise)
 
-    for execution in ({}, {"batch_size": 2, "devices": jax.devices("cpu")[:2], "vectorize": True}):
+    for execution in ({}, {"batch_size": 2, "vectorize": True}):
         state = mgsl.init(
             key,
             lik,
@@ -282,6 +282,43 @@ def test_devices_shard_identically():
         """,
         {"XLA_FLAGS": "--xla_force_host_platform_device_count=4"},
     )
+
+
+def test_initial_samples_sharded():
+    run_subprocess(
+        """
+        import jax, jax.numpy as jnp, numpy as np
+        jax.config.update("jax_enable_x64", True)
+        import mgsl
+        from problems import LinGauss, tight_options
+        assert len(jax.devices()) == 4
+        p = LinGauss.make(d=6, n=8)
+        draws = np.random.default_rng(0).normal(size=(10, 6))
+        go = lambda **kw: mgsl.init(jax.random.key(0), p.lik(), jnp.asarray(p.mean),
+                                    n_paths=10, tau_start=2.0, options=tight_options(),
+                                    initial_samples=draws, **kw)
+        ref = go()
+        for kw in ({"devices": jax.devices(), "batch_size": 4},
+                   {"devices": jax.devices(), "vectorize": True}):
+            np.testing.assert_allclose(go(**kw).y, ref.y, rtol=1e-14, atol=1e-14)
+        """,
+        {"XLA_FLAGS": "--xla_force_host_platform_device_count=4"},
+    )
+
+
+def test_rbg_vectorized_independent_of_batching(lin):
+    """Under vmap, RBG draws depend on the batch's first key, not each path's (issue #17)."""
+    sched = mgsl.Schedule(6, 1.0, 1e3, 3)
+
+    def go(**kw):
+        key = jax.random.key(0, impl="rbg")
+        return mgsl.sample(
+            key, lin.lik(), jnp.asarray(lin.mean), sched, tight_options(), progress=False, **kw
+        )
+
+    ref = go()
+    for kw in ({"vectorize": True}, {"vectorize": True, "batch_size": 4}):
+        np.testing.assert_array_equal(go(**kw).samples, ref.samples)
 
 
 def test_supplied_draws_match_effective_jax_dtype():

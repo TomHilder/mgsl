@@ -10,6 +10,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 
 - `initial_samples` lets `mgsl.init` and `mgsl.sample` use supplied latent draws.
 
+### Fixed
+
+- With an `rbg` or `unsafe_rbg` key and `vectorize=True`, paths in different batches could
+  share random numbers ([#17](https://github.com/TomHilder/mgsl/issues/17)). Paths within a
+  compiled call now run one after another for these keys, so each path uses its own key.
+
 ## [0.1.2] - 2026-11-26
 
 ### Fixed
