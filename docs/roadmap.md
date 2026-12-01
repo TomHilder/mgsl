@@ -16,5 +16,5 @@ Complex-valued data (e.g. radio interferometry) in `gaussian` and the NIFTy.re a
 
 ## Checkpointing during a run
 
-Save the sampler state and finished samples as a run progresses (every few τ steps, or as
-batches finish), so a crashed run restarts from its last checkpoint instead of losing everything.
+Save in-progress path state every few τ steps and restart an interrupted run automatically
+from its last checkpoint. Finished paths can already be saved with `output_dir`.

@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 ### Added
 
 - `initial_samples` lets `mgsl.init` and `mgsl.sample` use supplied latent draws.
+- `mgsl.sample(..., output_dir=...)` saves completed samples and resumable path checkpoints.
 
 ### Fixed
 

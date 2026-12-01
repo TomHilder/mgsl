@@ -155,9 +155,8 @@ independent noise to the initial observations.
 
 ### Resuming and checkpointing
 
-The state holds everything needed to continue/resume paths. This includes he paths'
-observations and centres, the observation time and step count, and the run's key and the
-latent's structure.
+The state holds the paths' observations and centres, the observation time and step count,
+the run's key and path IDs, and the latent's structure.
 
 ```python
 mgsl.save_state("run.npz", result.state)
@@ -179,10 +178,41 @@ for k in range(0, 63, 8):
 
 `MGSLDiagnostics.concatenate(a, b)` joins the chunks' diagnostics.
 
-This is pretty clunky right now and one of the main areas of improvement for the code base
-is probably a better and automatic checkpointing system.
+#### Save finished samples
+
+Pass `output_dir` to save each finished sample with a checkpoint for its path. The parent
+directory must exist. The run directory can already exist. MGSL leaves unrelated files in
+place and raises `FileExistsError` before sampling if a planned path directory name is in use.
+
+```python
+result = mgsl.sample(
+    key, lik, mu, schedule, options, output_dir="run"
+)
+sample = mgsl.load_sample("run/path-1/sample.npz", like=mu)
+state = mgsl.load_state("run/path-1/state.npz", like=mu)
+state, report = mgsl.advance(lik, state, mgsl.grid(state.tau, 1e5, 16), options)
+samples, final = mgsl.finalize(lik, state, options)
+```
+
+Each `path-<id>` directory appears once all three files are ready. The IDs are zero-based and
+match the path rows in the returned result.
+
+- `sample.npz` contains `leaf_0`, `leaf_1`, and so on in JAX pytree leaf order. Each array
+  has no leading path axis. Pass the original latent as `like` to `load_sample`. MGSL
+  checks its structure and shapes, then restores the saved dtypes, including `bfloat16`.
+  Frozen paths have NaN samples as in `result.samples`.
+- `state.npz` contains the path's state at the final observation time. Load it with the
+  original latent structure as `like` to continue that path.
+- `metadata.json` gives `path_id`, `tau_final`, and `failures`. Counts cover the start,
+  all steps, and the terminal fit.
+
+MGSL writes each terminal batch as it finishes. Completed path directories remain
+available if a later batch fails, a solver warning is raised as an error, or the run is interrupted.
+Continue a saved path explicitly using `load_state`, `advance`, and `finalize`.
 
 ### Paths, batches and devices
+
+By default, `mgsl.sample` advances all paths to each grid point before taking the next step.
 
 - `vectorize`: within a compiled call, paths run one after another by default, each with as
   many solver iterations as it needs. `vectorize=True` batches them with `jax.vmap` instead,

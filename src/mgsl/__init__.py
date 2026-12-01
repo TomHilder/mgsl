@@ -4,6 +4,7 @@ Posterior sampling by stochastic localisation, with the drift at each step from 
 MGVI fit of the localising distribution.
 """
 
+from ._output import load_sample
 from .diagnostics import CGStats, Failures, FitDiagnostics, MGSLDiagnostics
 from .likelihood import Likelihood, check_likelihood, gaussian
 from .mgvi import MGVIResult, mgvi_fit
@@ -36,6 +37,7 @@ __all__ = [
     "gaussian",
     "grid",
     "init",
+    "load_sample",
     "load_state",
     "mgvi_fit",
     "sample",
