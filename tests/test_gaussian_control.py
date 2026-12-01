@@ -80,3 +80,16 @@ def test_exact_with_preconditioner(lin):
     d = res.diagnostics
     assert np.max(d.cg_draws.mean_iter) <= 2
     assert np.max(d.cg_draws.max_rel_residual) < 1e-8  # of the unpreconditioned system
+
+
+def test_exact_initial_samples_from_wrong_centre(lin):
+    """Exact posterior draws as initial_samples give exact samples even from a wrong centre
+    (which, without them, biases every sample; see test_wrong_centre_bias_is_exact)."""
+    rng = np.random.default_rng(6)
+    draws = rng.multivariate_normal(lin.mean, lin.cov, N_PATHS)
+    mu = jnp.asarray(lin.mean + 3.0 * rng.normal(size=lin.d))
+    sched = mgsl.Schedule(N_PATHS, 1.0, TAU_FINAL, 8)
+    res = mgsl.sample(
+        jax.random.key(4), lin.lik(), mu, sched, tight_options(), initial_samples=draws
+    )
+    assert_standard_normal(whiten(np.asarray(res.samples), lin.mean, lin.cov))
